@@ -1,7 +1,21 @@
 import json
+import os
+import sys
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from rectification_system import run
+
+# Run from any working directory, and never crash on consoles that cannot print unicode.
+os.chdir(Path(__file__).resolve().parent)
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+from rectification_system import run, clean_article
+
+WORKERS = int(os.getenv("RECTIFIER_WORKERS", "6"))
 
 def get_article_mapping(article_id: str):
     # Load article mapping to get file paths
@@ -22,6 +36,15 @@ def get_ai_generated_article(article_id: str):
     with open(fpath, 'r', encoding='utf-8') as f:
         article = f.read()
     return article
+
+def get_source_article(article_id: str):
+    # Read the ground-truth source article used to generate the AI article
+    _mapping = get_article_mapping(article_id)
+    fpath = _mapping.get('source_file')
+    if not fpath or not Path(fpath).exists():
+        return None
+    with open(fpath, 'r', encoding='utf-8') as f:
+        return f.read()
 
 def save_rectified_article(article_id: str, rectified_content: str):
     mapping = get_article_mapping(article_id)
@@ -46,15 +69,42 @@ def rectify_article(article_id: str):
     """
     
     ai_generated_content = get_ai_generated_article(article_id)
+    source_content = get_source_article(article_id)
     
     # PLUG YOUR CUSTOM RECTIFIER HERE
-    rectified_content = run(ai_generated_content)
+    try:
+        rectified_content = run(ai_generated_content, source_content, article_id=article_id)
+    except Exception as e:
+        # Safety net: never lose an article; ship the cleaned AI text instead.
+        print(f"✗ Rectifier error on {article_id}: {e} (saving cleaned article)")
+        rectified_content = clean_article(ai_generated_content)
     ###################################
     
     save_rectified_article(article_id, rectified_content)
     
     print(f"✓ Rectified {article_id}")
     return rectified_content
+
+
+def _process_batch(articles):
+    """Rectify a list of mapping entries in parallel; one failure never stops the batch."""
+    total = len(articles)
+    done = 0
+    with ThreadPoolExecutor(max_workers=max(1, WORKERS)) as pool:
+        futures = {pool.submit(rectify_article, a['article_id']): a['article_id'] for a in articles}
+        for fut in as_completed(futures):
+            article_id = futures[fut]
+            done += 1
+            try:
+                fut.result()
+            except Exception as e:
+                print(f"✗ Error processing {article_id}: {str(e)}")
+                try:
+                    # last resort: still write a file for this article
+                    save_rectified_article(article_id, clean_article(get_ai_generated_article(article_id)))
+                except Exception as e2:
+                    print(f"✗ Could not save fallback for {article_id}: {e2}")
+            print(f"[{done}/{total}] finished {article_id}")
 
 
 def test_rectifier(count: int):
@@ -64,49 +114,25 @@ def test_rectifier(count: int):
     Args:
         count: Number of articles to test (default: 16)
     """
-    # Load article mapping
     with open('article_mapping.json', 'r') as f:
         articles = json.load(f)
-    
-    # Test on first 'count' articles
-    for i, article in enumerate(articles[:count]):
-        if i >= count:
-            break
-        
-        article_id = article['article_id']
-        
-        print(f"\nProcessing {article_id} ({i+1}/{count})...")
-        
-        try:
-            rectify_article(article_id)
-        except Exception as e:
-            print(f"✗ Error processing {article_id}: {str(e)}")
+    _process_batch(articles[:count])
 
 
 def rectify_all():
     """
-    Generate rectified articles for all 100 articles.
+    Generate rectified articles for all 104 articles.
     """
-    # Load article mapping
     with open('article_mapping.json', 'r') as f:
         articles = json.load(f)
     
     total = len(articles)
+    _process_batch(articles)
     
-    for i, article in enumerate(articles):
-        article_id = article['article_id']
-        
-        print(f"\nProcessing {article_id} ({i+1}/{total})...")
-        
-        try:
-            rectify_article(article_id)
-        except Exception as e:
-            print(f"✗ Error processing {article_id}: {str(e)}")
-    
+    written = sum(1 for a in articles if Path(a['rectified_file']).exists())
     print(f"\n{'='*50}")
-    print(f"Completed! Processed {total} articles.")
+    print(f"Completed! Processed {total} articles ({written} files present in rectified_articles/).")
     print(f"{'='*50}")
-
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
@@ -115,7 +141,7 @@ if __name__ == "__main__":
     parser.add_argument(
         'command',
         choices=['test', 'rectify-all'],
-        help='Command to execute: "test" to process first 16 articles, "rectify-all" to process all 100 articles'
+        help='Command to execute: "test" to process first 16 articles, "rectify-all" to process all 104 articles'
     )
     parser.add_argument(
         '--count',
@@ -130,5 +156,5 @@ if __name__ == "__main__":
         print(f"Testing rectification system on first {args.count} articles...")
         test_rectifier(count=args.count)
     elif args.command == 'rectify-all':
-        print("Processing all 100 articles...")
+        print("Processing all articles...")
         rectify_all()
